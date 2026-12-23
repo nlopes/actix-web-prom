@@ -10,10 +10,10 @@ Prometheus instrumentation for [actix-web](https://github.com/actix/actix-web). 
 By default two metrics are tracked (this assumes the namespace `actix_web_prom`):
 
   - `actix_web_prom_http_requests_total` (labels: endpoint, method, status): the total number
-    of HTTP requests handled by the actix HttpServer.
+    of HTTP requests handled by the actix `HttpServer`.
 
   - `actix_web_prom_http_requests_duration_seconds` (labels: endpoint, method, status): the
-    request duration for all HTTP requests handled by the actix HttpServer.
+    request duration for all HTTP requests handled by the actix `HttpServer`.
 
 
 ## Usage
