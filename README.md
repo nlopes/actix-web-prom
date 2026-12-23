@@ -16,7 +16,8 @@ By default two metrics are tracked (this assumes the namespace `actix_web_prom`)
     request duration for all HTTP requests handled by the actix `HttpServer`.
 
 Both metrics include requests for which an inner middleware returns an `Err`. The `status`
-label is the status of the error's response.
+label is the error's `ResponseError::status_code()`. If your error type overrides
+`error_response()`, override `status_code()` to return the same status.
 
 See the [upgrade guide](https://github.com/nlopes/actix-web-prom/blob/main/UPGRADING.md) for changes between releases.
 
@@ -293,7 +294,19 @@ async fn get_post() -> HttpResponse {
 ```
 
 If an inner middleware returns an `Err`, the `endpoint` label is the route pattern and
-ignores `cardinality_keep_params`.
+ignores `cardinality_keep_params`. The pattern comes from the path that the metrics
+middleware receives. If you use `NormalizePath`, register it after the metrics middleware
+so that it runs first:
+
+```rust
+use actix_web::{App, middleware::NormalizePath};
+use actix_web_prom::PrometheusMetricsBuilder;
+
+let prometheus = PrometheusMetricsBuilder::new("api").build().unwrap();
+let app = App::new()
+    .wrap(prometheus)
+    .wrap(NormalizePath::trim());
+```
 
 ### Configurable metric names
 

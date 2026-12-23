@@ -27,7 +27,7 @@ of `http_requests_duration_seconds_name`.
 - `exclude_regex` no longer panics on invalid patterns; regex compilation is deferred to `build()` which returns the error via `Result`
 
 ### Fixed
-- Requests for which an inner middleware returns an `Err` now appear in the metrics, with the status of the error's response. Error counts can increase after you upgrade. ([#91](https://github.com/nlopes/actix-web-prom/issues/91))
+- Requests for which an inner middleware returns an `Err` now appear in the metrics, with the status from `ResponseError::status_code()`. Error counts can increase after you upgrade. ([#91](https://github.com/nlopes/actix-web-prom/issues/91))
 
 ## [0.10.0] - 2025-05-10
 
