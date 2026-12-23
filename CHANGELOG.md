@@ -9,6 +9,20 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ## Unreleased
 
+### Breaking changes
+
+The default request duration histogram changed from `http_requests_duration_seconds`
+to `http_request_duration_seconds` to match the [Prometheus naming guide](https://prometheus.io/docs/practices/naming/).
+Thanks to @albertogg for [#75](https://github.com/nlopes/actix-web-prom/pull/75).
+
+See the [upgrade guide](UPGRADING.md#request-duration-histogram) to update
+your queries or keep the old metric name.
+
+### Deprecated
+
+Use `ActixMetricsConfiguration::http_request_duration_seconds_name` in place
+of `http_requests_duration_seconds_name`.
+
 ### Changed
 - `exclude_regex` no longer panics on invalid patterns; regex compilation is deferred to `build()` which returns the error via `Result`
 

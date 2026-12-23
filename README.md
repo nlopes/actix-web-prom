@@ -12,17 +12,17 @@ By default two metrics are tracked (this assumes the namespace `actix_web_prom`)
   - `actix_web_prom_http_requests_total` (labels: endpoint, method, status): the total number
     of HTTP requests handled by the actix `HttpServer`.
 
-  - `actix_web_prom_http_requests_duration_seconds` (labels: endpoint, method, status): the
+  - `actix_web_prom_http_request_duration_seconds` (labels: endpoint, method, status): the
     request duration for all HTTP requests handled by the actix `HttpServer`.
 
+See the [upgrade guide](https://github.com/nlopes/actix-web-prom/blob/main/UPGRADING.md) for changes between releases.
 
 ## Usage
 
-First add `actix-web-prom` to your `Cargo.toml`:
+Add the middleware to your project with Cargo.
 
-```toml
-[dependencies]
-actix-web-prom = "0.10.0"
+```sh
+cargo add actix-web-prom
 ```
 
 You then instantiate the prometheus middleware and pass it to `.wrap()`:
@@ -70,22 +70,22 @@ A call to the /metrics endpoint will expose your metrics:
 
 ```shell
 $ curl http://localhost:8080/metrics
-# HELP api_http_requests_duration_seconds HTTP request duration in seconds for all requests
-# TYPE api_http_requests_duration_seconds histogram
-api_http_requests_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="0.005"} 1
-api_http_requests_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="0.01"} 1
-api_http_requests_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="0.025"} 1
-api_http_requests_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="0.05"} 1
-api_http_requests_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="0.1"} 1
-api_http_requests_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="0.25"} 1
-api_http_requests_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="0.5"} 1
-api_http_requests_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="1"} 1
-api_http_requests_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="2.5"} 1
-api_http_requests_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="5"} 1
-api_http_requests_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="10"} 1
-api_http_requests_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="+Inf"} 1
-api_http_requests_duration_seconds_sum{endpoint="/metrics",label1="value1",method="GET",status="200"} 0.00003
-api_http_requests_duration_seconds_count{endpoint="/metrics",label1="value1",method="GET",status="200"} 1
+# HELP api_http_request_duration_seconds HTTP request duration in seconds for all requests
+# TYPE api_http_request_duration_seconds histogram
+api_http_request_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="0.005"} 1
+api_http_request_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="0.01"} 1
+api_http_request_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="0.025"} 1
+api_http_request_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="0.05"} 1
+api_http_request_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="0.1"} 1
+api_http_request_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="0.25"} 1
+api_http_request_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="0.5"} 1
+api_http_request_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="1"} 1
+api_http_request_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="2.5"} 1
+api_http_request_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="5"} 1
+api_http_request_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="10"} 1
+api_http_request_duration_seconds_bucket{endpoint="/metrics",label1="value1",method="GET",status="200",le="+Inf"} 1
+api_http_request_duration_seconds_sum{endpoint="/metrics",label1="value1",method="GET",status="200"} 0.00003
+api_http_request_duration_seconds_count{endpoint="/metrics",label1="value1",method="GET",status="200"} 1
 # HELP api_http_requests_total Total number of HTTP requests
 # TYPE api_http_requests_total counter
 api_http_requests_total{endpoint="/metrics",label1="value1",method="GET",status="200"} 1
@@ -262,22 +262,23 @@ See the full example `with_cardinality_on_params.rs`.
 
 ### Configurable metric names
 
-If you want to rename the default metrics, you can use `ActixMetricsConfiguration` to do so.
+Use `ActixMetricsConfiguration` to change metric names. The builder adds the
+namespace prefix, so this example exports `api_request_duration_seconds`.
 
 ```rust
-use actix_web_prom::{PrometheusMetricsBuilder, ActixMetricsConfiguration};
+use actix_web_prom::{ActixMetricsConfiguration, PrometheusMetricsBuilder};
 
-PrometheusMetricsBuilder::new("api")
+let prometheus = PrometheusMetricsBuilder::new("api")
     .endpoint("/metrics")
     .metrics_configuration(
         ActixMetricsConfiguration::default()
-        .http_requests_duration_seconds_name("my_http_request_duration"),
+            .http_request_duration_seconds_name("request_duration_seconds"),
     )
     .build()
     .unwrap();
 ```
 
-See full example `configuring_default_metrics.rs`.
+See the full example in `configuring_default_metrics.rs`.
 
 ### Masking unknown paths
 
@@ -300,11 +301,11 @@ PrometheusMetricsBuilder::new("api")
 The above will convert all `/<nonexistent-path>` into `UNKNOWN`:
 
 ```
-http_requests_duration_seconds_sum{endpoint="/favicon.ico",method="GET",status="400"} 0.000424898
+api_http_request_duration_seconds_sum{endpoint="/favicon.ico",method="GET",status="400"} 0.000424898
 ```
 
 becomes
 
 ```
-http_requests_duration_seconds_sum{endpoint="UNKNOWN",method="GET",status="400"} 0.000424898
+api_http_request_duration_seconds_sum{endpoint="UNKNOWN",method="GET",status="400"} 0.000424898
 ```
