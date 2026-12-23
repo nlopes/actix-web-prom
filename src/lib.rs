@@ -813,32 +813,31 @@ where
         // mixed_pattern is the final path used as label value in metrics
         let mixed_pattern = match full_pattern {
             None => path.clone(),
-            // Every parameter keeps its placeholder, so the pattern is the label as it is.
-            Some(full_pattern)
-                if params_keep_path_cardinality.is_empty() && !has_nested_braces(&full_pattern) =>
-            {
-                this.inner.normalize_pattern(&full_pattern).into_owned()
-            }
             Some(full_pattern) => {
-                let mut params: HashMap<String, String> = HashMap::new();
-
-                for (key, val) in req.match_info().iter() {
-                    if params_keep_path_cardinality.contains(&key.to_string()) {
-                        params.insert(key.to_string(), val.to_string());
-                        continue;
-                    }
-                    params.insert(key.to_string(), format!("{{{key}}}"));
-                }
-
                 let normalized_pattern = this.inner.normalize_pattern(&full_pattern);
-
-                if let Ok(mixed_cardinality_pattern) = strfmt(&normalized_pattern, &params) {
-                    mixed_cardinality_pattern
+                if params_keep_path_cardinality.is_empty()
+                    && captures_match(&normalized_pattern, req)
+                {
+                    normalized_pattern.into_owned()
                 } else {
-                    warn!(
-                        "Cannot build mixed cardinality pattern {full_pattern}, with params {params:?}"
-                    );
-                    full_pattern
+                    let mut params: HashMap<String, String> = HashMap::new();
+
+                    for (key, val) in req.match_info().iter() {
+                        if params_keep_path_cardinality.contains(&key.to_string()) {
+                            params.insert(key.to_string(), val.to_string());
+                            continue;
+                        }
+                        params.insert(key.to_string(), format!("{{{key}}}"));
+                    }
+
+                    if let Ok(mixed_cardinality_pattern) = strfmt(&normalized_pattern, &params) {
+                        mixed_cardinality_pattern
+                    } else {
+                        warn!(
+                            "Cannot build mixed cardinality pattern {full_pattern}, with params {params:?}"
+                        );
+                        full_pattern
+                    }
                 }
             }
         };
@@ -901,18 +900,22 @@ where
     }
 }
 
-/// Returns true if a `{...}` segment of `pattern` has braces of its own, as in `{id:[0-9]{3}}`.
-/// `normalize_pattern` leaves a stray `}` after such a segment, which `strfmt` rejects.
-fn has_nested_braces(pattern: &str) -> bool {
-    let mut depth = 0;
-    pattern.bytes().any(|byte| {
-        match byte {
-            b'{' => depth += 1,
-            b'}' => depth -= 1,
-            _ => {}
+// Guards and aliases can leave match_pattern() and match_info() out of sync.
+// Let strfmt handle missing names and stray braces left by nested constraints.
+fn captures_match(mut pattern: &str, req: &actix_web::HttpRequest) -> bool {
+    for (key, _) in req.match_info().iter() {
+        let Some((prefix, rest)) = pattern.split_once('{') else {
+            return false;
+        };
+        let Some((name, suffix)) = rest.split_once('}') else {
+            return false;
+        };
+        if prefix.contains('}') || name != key {
+            return false;
         }
-        depth > 1
-    })
+        pattern = suffix;
+    }
+    !pattern.contains(['{', '}'])
 }
 
 #[doc(hidden)]
@@ -1246,6 +1249,64 @@ actix_web_prom_http_requests_total{endpoint=\"/resource/{id}\",method=\"GET\",st
         assert!(body.contains(
             "actix_web_prom_http_requests_total{endpoint=\"/resource/{id}\",method=\"GET\",status=\"200\"} 1"
         ));
+    }
+
+    #[actix_web::test]
+    async fn middleware_excludes_guard_fallback_by_original_pattern() {
+        let pattern = "/resource/{id:[0-9]+}";
+        let prometheus = PrometheusMetricsBuilder::new("api")
+            .endpoint("/metrics")
+            .exclude(pattern)
+            .build()
+            .unwrap();
+        let app = init_service(
+            App::new()
+                .wrap(prometheus)
+                .service(
+                    web::resource(pattern)
+                        .guard(actix_web::guard::Post())
+                        .to(HttpResponse::Ok),
+                )
+                .default_service(web::to(HttpResponse::Ok)),
+        )
+        .await;
+
+        for request in [TestRequest::get(), TestRequest::post()] {
+            let res = call_service(&app, request.uri("/resource/123").to_request()).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            read_body(res).await;
+        }
+
+        let body = call_and_read_body(&app, TestRequest::get().uri("/metrics").to_request()).await;
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains(
+            r#"api_http_requests_total{endpoint="/resource/{id}",method="POST",status="200"} 1"#
+        ));
+        assert!(!body.contains(r#"method="GET""#), "{body}");
+    }
+
+    #[actix_web::test]
+    async fn middleware_preserves_pattern_when_alias_captures_a_different_parameter() {
+        let prometheus = PrometheusMetricsBuilder::new("api")
+            .endpoint("/metrics")
+            .build()
+            .unwrap();
+        let app = init_service(
+            App::new()
+                .wrap(prometheus)
+                .service(web::resource(["/old/{id:[0-9]+}", "/new/{name}"]).to(HttpResponse::Ok)),
+        )
+        .await;
+
+        let res = call_service(&app, TestRequest::get().uri("/new/abc").to_request()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        read_body(res).await;
+
+        let body = call_and_read_body(&app, TestRequest::get().uri("/metrics").to_request()).await;
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains(
+            r#"api_http_requests_total{endpoint="/old/{id:[0-9]+}",method="GET",status="200"} 1"#
+        ), "{body}");
     }
 
     #[actix_web::test]
