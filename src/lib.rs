@@ -9,14 +9,14 @@ By default two metrics are tracked (this assumes the namespace `actix_web_prom`)
   - `actix_web_prom_http_request_duration_seconds` (labels: endpoint, method, status): the
     request duration for all HTTP requests handled by the actix `HttpServer`.
 
+See the [upgrade guide](https://github.com/nlopes/actix-web-prom/blob/main/UPGRADING.md) for changes between releases.
 
 # Usage
 
-First add `actix-web-prom` to your `Cargo.toml`:
+Add the middleware to your project with Cargo.
 
-```toml
-[dependencies]
-actix-web-prom = "0.10.0"
+```sh
+cargo add actix-web-prom
 ```
 
 You then instantiate the prometheus middleware and pass it to `.wrap()`:
@@ -262,22 +262,23 @@ See the full example `with_cardinality_on_params.rs`.
 
 ## Configurable metric names
 
-If you want to rename the default metrics, you can use `ActixMetricsConfiguration` to do so.
+Use `ActixMetricsConfiguration` to change metric names. The builder adds the
+namespace prefix, so this example exports `api_request_duration_seconds`.
 
 ```rust
-use actix_web_prom::{PrometheusMetricsBuilder, ActixMetricsConfiguration};
+use actix_web_prom::{ActixMetricsConfiguration, PrometheusMetricsBuilder};
 
-PrometheusMetricsBuilder::new("api")
+let prometheus = PrometheusMetricsBuilder::new("api")
     .endpoint("/metrics")
     .metrics_configuration(
         ActixMetricsConfiguration::default()
-        .http_requests_duration_seconds_name("my_http_request_duration"),
+            .http_request_duration_seconds_name("request_duration_seconds"),
     )
     .build()
     .unwrap();
 ```
 
-See full example `configuring_default_metrics.rs`.
+See the full example in `configuring_default_metrics.rs`.
 
 ## Masking unknown paths
 
@@ -300,13 +301,13 @@ PrometheusMetricsBuilder::new("api")
 The above will convert all `/<nonexistent-path>` into `UNKNOWN`:
 
 ```text
-http_request_duration_seconds_sum{endpoint="/favicon.ico",method="GET",status="400"} 0.000424898
+api_http_request_duration_seconds_sum{endpoint="/favicon.ico",method="GET",status="400"} 0.000424898
 ```
 
 becomes
 
 ```text
-http_request_duration_seconds_sum{endpoint="UNKNOWN",method="GET",status="400"} 0.000424898
+api_http_request_duration_seconds_sum{endpoint="UNKNOWN",method="GET",status="400"} 0.000424898
 ```
 */
 #![deny(missing_docs)]
@@ -476,7 +477,7 @@ impl PrometheusMetricsBuilder {
 
         let http_request_duration_seconds_opts = HistogramOpts::new(
             self.metrics_configuration
-                .http_requests_duration_seconds_name
+                .http_request_duration_seconds_name
                 .clone(),
             "HTTP request duration in seconds for all requests",
         )
@@ -580,7 +581,7 @@ impl LabelsConfiguration {
 /// Stores individual metric configuration objects
 pub struct ActixMetricsConfiguration {
     http_requests_total_name: String,
-    http_requests_duration_seconds_name: String,
+    http_request_duration_seconds_name: String,
     labels: LabelsConfiguration,
 }
 
@@ -588,7 +589,7 @@ impl Default for ActixMetricsConfiguration {
     fn default() -> Self {
         Self {
             http_requests_total_name: String::from("http_requests_total"),
-            http_requests_duration_seconds_name: String::from("http_request_duration_seconds"),
+            http_request_duration_seconds_name: String::from("http_request_duration_seconds"),
             labels: LabelsConfiguration::default(),
         }
     }
@@ -609,11 +610,19 @@ impl ActixMetricsConfiguration {
         self
     }
 
-    /// Set name for `http_request_duration_seconds` metric
+    /// Set the request duration histogram name without the namespace prefix.
+    /// The default is `http_request_duration_seconds`.
     #[must_use]
-    pub fn http_requests_duration_seconds_name(mut self, name: &str) -> Self {
-        name.clone_into(&mut self.http_requests_duration_seconds_name);
+    pub fn http_request_duration_seconds_name(mut self, name: &str) -> Self {
+        name.clone_into(&mut self.http_request_duration_seconds_name);
         self
+    }
+
+    /// Alias for [`Self::http_request_duration_seconds_name`].
+    #[deprecated(note = "use `http_request_duration_seconds_name` instead")]
+    #[must_use]
+    pub fn http_requests_duration_seconds_name(self, name: &str) -> Self {
+        self.http_request_duration_seconds_name(name)
     }
 }
 
@@ -1025,6 +1034,9 @@ mod tests {
 actix_web_prom_http_request_duration_seconds_bucket{endpoint=\"/health_check\",method=\"GET\",status=\"200\",le=\"0.005\"} 1
 "
         ).to_vec()).unwrap()));
+        assert!(body.contains("actix_web_prom_http_request_duration_seconds_sum{"));
+        assert!(body.contains("actix_web_prom_http_request_duration_seconds_count{"));
+        assert!(!body.contains("actix_web_prom_http_requests_duration_seconds"));
         assert!(
             body.contains(
                 &String::from_utf8(
@@ -1569,9 +1581,41 @@ actix_web_prom_http_requests_total{endpoint=\"/health_check\",label1=\"value1\",
     }
 
     #[actix_web::test]
+    async fn middleware_legacy_histogram_name() {
+        let name = "http_requests_duration_seconds";
+        let current = ActixMetricsConfiguration::default().http_request_duration_seconds_name(name);
+        #[expect(deprecated, reason = "Test both spellings of the histogram setter")]
+        let legacy = ActixMetricsConfiguration::default().http_requests_duration_seconds_name(name);
+
+        for config in [current, legacy] {
+            let prometheus = PrometheusMetricsBuilder::new("api")
+                .endpoint("/metrics")
+                .metrics_configuration(config)
+                .build()
+                .unwrap();
+            let app = init_service(
+                App::new()
+                    .wrap(prometheus)
+                    .service(web::resource("/health").to(HttpResponse::Ok)),
+            )
+            .await;
+
+            call_and_read_body(&app, TestRequest::with_uri("/health").to_request()).await;
+            let res =
+                call_and_read_body(&app, TestRequest::with_uri("/metrics").to_request()).await;
+            let body = std::str::from_utf8(&res).unwrap();
+            assert!(body.contains("api_http_requests_duration_seconds_bucket{"));
+            assert!(body.contains("api_http_requests_duration_seconds_sum{"));
+            assert!(body.contains("api_http_requests_duration_seconds_count{"));
+            assert!(!body.contains("api_http_request_duration_seconds"));
+            assert!(body.contains("api_http_requests_total{"));
+        }
+    }
+
+    #[actix_web::test]
     async fn middleware_metrics_configuration() {
         let metrics_config = ActixMetricsConfiguration::default()
-            .http_requests_duration_seconds_name("my_http_request_duration")
+            .http_request_duration_seconds_name("my_http_request_duration")
             .http_requests_total_name("my_http_requests_total");
 
         let prometheus = PrometheusMetricsBuilder::new("actix_web_prom")

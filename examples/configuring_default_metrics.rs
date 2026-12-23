@@ -11,7 +11,7 @@ async fn main() -> std::io::Result<()> {
         .endpoint("/metrics")
         .metrics_configuration(
             ActixMetricsConfiguration::default()
-                .http_requests_duration_seconds_name("my_http_request_duration"),
+                .http_request_duration_seconds_name("request_duration_seconds"),
         )
         .build()
         .unwrap();
