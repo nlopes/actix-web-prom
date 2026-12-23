@@ -18,6 +18,9 @@ Thanks to @albertogg for [#75](https://github.com/nlopes/actix-web-prom/pull/75)
 See the [upgrade guide](UPGRADING.md#request-duration-histogram) to update
 your queries or keep the old metric name.
 
+### Added
+- `PrometheusMetrics::handler()` returns a request handler that serves the metrics from a normal route. Inner middleware such as loggers and `Compress` then handles `/metrics` like any other route. `PrometheusMetricsBuilder::endpoint` still works. ([#5](https://github.com/nlopes/actix-web-prom/issues/5), [#39](https://github.com/nlopes/actix-web-prom/issues/39), [#88](https://github.com/nlopes/actix-web-prom/issues/88))
+
 ### Deprecated
 
 Use `ActixMetricsConfiguration::http_request_duration_seconds_name` in place
@@ -28,6 +31,7 @@ of `http_requests_duration_seconds_name`.
 
 ### Fixed
 - Requests for which an inner middleware returns an `Err` now appear in the metrics, with the status from `ResponseError::status_code()`. Error counts can increase after you upgrade. ([#91](https://github.com/nlopes/actix-web-prom/issues/91))
+- The endpoint set with `PrometheusMetricsBuilder::endpoint` no longer sends the `Content-Encoding` header of the response it replaces. With `Compress` as an inner middleware, clients could receive plain text marked as gzip. ([#88](https://github.com/nlopes/actix-web-prom/issues/88))
 
 ## [0.10.0] - 2025-05-10
 

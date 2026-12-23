@@ -95,6 +95,36 @@ api_http_request_duration_seconds_count{endpoint="/metrics",label1="value1",meth
 api_http_requests_total{endpoint="/metrics",label1="value1",method="GET",status="200"} 1
 ```
 
+### Serving metrics from a route
+
+With `.endpoint()`, the middleware replaces the response of the inner service. Inner
+middleware such as a logger sees the original response, which is usually a `404`.
+
+To serve the metrics from a normal route instead, leave out `.endpoint()` and register
+`PrometheusMetrics::handler()`:
+
+```rust
+use actix_web::{App, HttpServer, web};
+use actix_web_prom::PrometheusMetricsBuilder;
+
+#[actix_web::main]
+async fn main() -> std::io::Result<()> {
+    let prometheus = PrometheusMetricsBuilder::new("api").build().unwrap();
+
+    HttpServer::new(move || {
+        App::new()
+            .route("/metrics", web::get().to(prometheus.handler()))
+            .wrap(prometheus.clone())
+    })
+    .bind("127.0.0.1:8080")?
+    .run()
+    .await
+}
+```
+
+Middleware, guards and scopes then apply to `/metrics` as they do to any other route. You
+can also register the handler on a different `HttpServer`, for example on a private port.
+
 ### Features
 If you enable `process` feature of this crate, default process metrics will also be collected.
 [Default process metrics](https://prometheus.io/docs/instrumenting/writing_clientlibs/#process-metrics)

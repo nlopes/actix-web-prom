@@ -91,6 +91,36 @@ api_http_request_duration_seconds_count{endpoint="/metrics",label1="value1",meth
 api_http_requests_total{endpoint="/metrics",label1="value1",method="GET",status="200"} 1
 ```
 
+## Serving metrics from a route
+
+With `.endpoint()`, the middleware replaces the response of the inner service. Inner
+middleware such as a logger sees the original response, which is usually a `404`.
+
+To serve the metrics from a normal route instead, leave out `.endpoint()` and register
+`PrometheusMetrics::handler()`:
+
+```rust,no_run
+use actix_web::{App, HttpServer, web};
+use actix_web_prom::PrometheusMetricsBuilder;
+
+#[actix_web::main]
+async fn main() -> std::io::Result<()> {
+    let prometheus = PrometheusMetricsBuilder::new("api").build().unwrap();
+
+    HttpServer::new(move || {
+        App::new()
+            .route("/metrics", web::get().to(prometheus.handler()))
+            .wrap(prometheus.clone())
+    })
+    .bind("127.0.0.1:8080")?
+    .run()
+    .await
+}
+```
+
+Middleware, guards and scopes then apply to `/metrics` as they do to any other route. You
+can also register the handler on a different `HttpServer`, for example on a private port.
+
 ## Features
 If you enable `process` feature of this crate, default process metrics will also be collected.
 [Default process metrics](https://prometheus.io/docs/instrumenting/writing_clientlibs/#process-metrics)
@@ -370,12 +400,12 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use actix_web::{
-    Error, HttpMessage,
+    Error, Handler, HttpMessage, HttpResponse,
     body::{BodySize, EitherBody, MessageBody},
     dev::{self, Service, ServiceRequest, ServiceResponse, Transform},
     http::{
         Method, StatusCode, Uri, Version,
-        header::{CONTENT_TYPE, HeaderValue},
+        header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderValue},
     },
     web::Bytes,
 };
@@ -439,6 +469,9 @@ impl PrometheusMetricsBuilder {
     /// Set actix web endpoint
     ///
     /// Example: "/metrics"
+    ///
+    /// The middleware replaces the response of the inner service for this path. To serve
+    /// the metrics from a normal route, use [`PrometheusMetrics::handler`] instead.
     #[must_use]
     pub fn endpoint(mut self, value: &str) -> Self {
         self.endpoint = Some(value.into());
@@ -705,6 +738,51 @@ pub struct PrometheusMetrics {
 }
 
 impl PrometheusMetrics {
+    /// Create a request handler that responds with the metrics.
+    ///
+    /// Register it as a route, and do not set [`PrometheusMetricsBuilder::endpoint`] to the
+    /// same path. The handler responds with status 500 if it cannot encode the metrics.
+    ///
+    /// ```
+    /// use actix_web::{App, web};
+    /// use actix_web_prom::PrometheusMetricsBuilder;
+    ///
+    /// let prometheus = PrometheusMetricsBuilder::new("api").build().unwrap();
+    /// let app = App::new()
+    ///     .route("/metrics", web::get().to(prometheus.handler()))
+    ///     .wrap(prometheus);
+    /// ```
+    #[must_use]
+    pub fn handler(&self) -> impl Handler<(), Output = HttpResponse> + use<> {
+        let metrics = Arc::new(self.clone());
+        move || {
+            let (status, content_type, body) = metrics.metrics_response();
+            ready(
+                HttpResponse::build(status)
+                    .insert_header((CONTENT_TYPE, content_type))
+                    .body(body),
+            )
+        }
+    }
+
+    fn metrics_response(&self) -> (StatusCode, HeaderValue, String) {
+        match self.metrics() {
+            Ok(body) => (
+                StatusCode::OK,
+                HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+                body,
+            ),
+            Err(e) => {
+                error!("Failed to encode metrics: {e}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                    String::new(),
+                )
+            }
+        }
+    }
+
     fn normalize_pattern<'a>(&self, pattern: &'a str) -> std::borrow::Cow<'a, str> {
         match &self.constraint_re {
             Some(re) => re.replace_all(pattern, "{$1}"),
@@ -961,25 +1039,11 @@ where
             // an endpoint to serve middleware results. The user is only required to set
             // the middleware and tell us what the endpoint should be.
             if inner.matches(&path, &method) {
-                let metrics_body = match inner.metrics() {
-                    Ok(body) => {
-                        head.status = StatusCode::OK;
-                        head.headers.insert(
-                            CONTENT_TYPE,
-                            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
-                        );
-                        body
-                    }
-                    Err(e) => {
-                        error!("Failed to encode metrics: {e}");
-                        head.status = StatusCode::INTERNAL_SERVER_ERROR;
-                        head.headers.insert(
-                            CONTENT_TYPE,
-                            HeaderValue::from_static("text/plain; charset=utf-8"),
-                        );
-                        String::new()
-                    }
-                };
+                let (status, content_type, metrics_body) = inner.metrics_response();
+                head.status = status;
+                head.headers.insert(CONTENT_TYPE, content_type);
+                // The encoding described the body that we replace.
+                head.headers.remove(CONTENT_ENCODING);
 
                 EitherBody::right(StreamLog {
                     body: metrics_body,
@@ -1199,6 +1263,94 @@ actix_web_prom_http_requests_total{endpoint=\"/health_check\",method=\"GET\",sta
                 .unwrap()
             )
         );
+    }
+
+    #[actix_web::test]
+    async fn handler_serves_metrics_through_inner_middleware() {
+        let prometheus = PrometheusMetricsBuilder::new("api").build().unwrap();
+        let app = init_service(
+            App::new()
+                .route("/health", web::get().to(HttpResponse::Ok))
+                .route("/metrics", web::get().to(prometheus.handler()))
+                .default_service(web::to(|| async {
+                    HttpResponse::NotFound().body("default service")
+                }))
+                .wrap_fn(|req, srv| {
+                    let fut = srv.call(req);
+                    async move {
+                        let mut res = fut.await?;
+                        let status = HeaderValue::from_str(res.status().as_str()).unwrap();
+                        res.headers_mut()
+                            .insert("x-inner-status".parse().unwrap(), status);
+                        Ok::<_, Error>(res)
+                    }
+                })
+                .wrap(prometheus),
+        )
+        .await;
+
+        call_and_read_body(&app, TestRequest::with_uri("/health").to_request()).await;
+        call_and_read_body(&app, TestRequest::with_uri("/metrics").to_request()).await;
+
+        let res = call_service(&app, TestRequest::with_uri("/metrics").to_request()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get("x-inner-status").unwrap(), "200");
+        assert_eq!(
+            res.headers().get(CONTENT_TYPE).unwrap(),
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        let body = String::from_utf8(read_body(res).await.to_vec()).unwrap();
+        for endpoint in ["/health", "/metrics"] {
+            let line = format!(
+                r#"api_http_requests_total{{endpoint="{endpoint}",method="GET",status="200"}} 1"#
+            );
+            assert!(body.contains(&line), "{body}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn handler_works_without_middleware() {
+        let prometheus = PrometheusMetricsBuilder::new("api").build().unwrap();
+        let counter = Counter::new("my_counter", "help").unwrap();
+        prometheus
+            .registry
+            .register(Box::new(counter.clone()))
+            .unwrap();
+        counter.inc();
+
+        let app = init_service(App::new().service(
+            web::scope("/internal").route("/metrics", web::get().to(prometheus.handler())),
+        ))
+        .await;
+
+        let req = TestRequest::with_uri("/internal/metrics").to_request();
+        let body = String::from_utf8(call_and_read_body(&app, req).await.to_vec()).unwrap();
+        assert!(body.contains("my_counter 1"), "{body}");
+    }
+
+    #[actix_web::test]
+    async fn middleware_endpoint_drops_content_encoding_of_replaced_body() {
+        let prometheus = PrometheusMetricsBuilder::new("api")
+            .endpoint("/metrics")
+            .build()
+            .unwrap();
+        let app = init_service(
+            App::new()
+                .default_service(web::to(|| async {
+                    HttpResponse::NotFound()
+                        .insert_header((CONTENT_ENCODING, "gzip"))
+                        .body("compressed")
+                }))
+                .wrap(prometheus),
+        )
+        .await;
+
+        let res = call_service(&app, TestRequest::with_uri("/metrics").to_request()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!res.headers().contains_key(CONTENT_ENCODING));
+
+        let res = call_service(&app, TestRequest::with_uri("/other").to_request()).await;
+        assert_eq!(res.headers().get(CONTENT_ENCODING).unwrap(), "gzip");
     }
 
     #[actix_web::test]

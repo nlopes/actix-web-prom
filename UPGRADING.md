@@ -50,3 +50,24 @@ configuration to keep your other settings.
 
 Send a request to your application, then check `/metrics`. With this configuration
 you should still see `api_http_requests_duration_seconds_count`.
+
+### Metrics route
+
+You don't need to change anything if `.endpoint("/metrics")` works for you.
+
+If you use a default service, or inner middleware such as `Logger` or `Compress`, you can
+now serve the metrics from a normal route. Remove `.endpoint("/metrics")` from the builder
+and register the handler:
+
+```rust
+use actix_web::{App, web};
+use actix_web_prom::PrometheusMetricsBuilder;
+
+let prometheus = PrometheusMetricsBuilder::new("api").build().unwrap();
+let app = App::new()
+    .route("/metrics", web::get().to(prometheus.handler()))
+    .wrap(prometheus);
+```
+
+Inner middleware now applies to `/metrics`. If it requires authentication, your Prometheus
+server must send credentials.
