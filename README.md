@@ -260,6 +260,35 @@ web::resource("/posts/{language}/{slug}")
 
 See the full example `with_cardinality_on_params.rs`.
 
+If you define routes with attribute macros such as `#[route]` or `#[get]`, pass a named middleware function to `from_fn` instead.
+This needs `actix-web` 4.9 or later.
+
+```rust
+use actix_web::{
+    Error, HttpMessage, HttpResponse,
+    body::MessageBody,
+    dev::{ServiceRequest, ServiceResponse},
+    get,
+    middleware::{Next, from_fn},
+};
+use actix_web_prom::MetricsConfig;
+
+async fn keep_language(
+    req: ServiceRequest,
+    next: Next<impl MessageBody>,
+) -> Result<ServiceResponse<impl MessageBody>, Error> {
+    req.extensions_mut().insert(MetricsConfig {
+        cardinality_keep_params: vec!["language".to_string()],
+    });
+    next.call(req).await
+}
+
+#[get("/posts/{language}/{slug}", wrap = "from_fn(keep_language)")]
+async fn get_post() -> HttpResponse {
+    HttpResponse::Ok().finish()
+}
+```
+
 ### Configurable metric names
 
 Use `ActixMetricsConfiguration` to change metric names. The builder adds the
