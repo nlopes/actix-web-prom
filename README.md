@@ -15,6 +15,9 @@ By default two metrics are tracked (this assumes the namespace `actix_web_prom`)
   - `actix_web_prom_http_request_duration_seconds` (labels: endpoint, method, status): the
     request duration for all HTTP requests handled by the actix `HttpServer`.
 
+Both metrics include requests for which an inner middleware returns an `Err`. The `status`
+label is the status of the error's response.
+
 See the [upgrade guide](https://github.com/nlopes/actix-web-prom/blob/main/UPGRADING.md) for changes between releases.
 
 ## Usage
@@ -288,6 +291,9 @@ async fn get_post() -> HttpResponse {
     HttpResponse::Ok().finish()
 }
 ```
+
+If an inner middleware returns an `Err`, the `endpoint` label is the route pattern and
+ignores `cardinality_keep_params`.
 
 ### Configurable metric names
 

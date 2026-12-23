@@ -9,6 +9,9 @@ By default two metrics are tracked (this assumes the namespace `actix_web_prom`)
   - `actix_web_prom_http_request_duration_seconds` (labels: endpoint, method, status): the
     request duration for all HTTP requests handled by the actix `HttpServer`.
 
+Both metrics include requests for which an inner middleware returns an `Err`. The `status`
+label is the status of the error's response.
+
 See the [upgrade guide](https://github.com/nlopes/actix-web-prom/blob/main/UPGRADING.md) for changes between releases.
 
 # Usage
@@ -289,6 +292,9 @@ async fn get_post() -> HttpResponse {
 }
 ```
 
+If an inner middleware returns an `Err`, the `endpoint` label is the route pattern and
+ignores `cardinality_keep_params`.
+
 ## Configurable metric names
 
 Use `ActixMetricsConfiguration` to change metric names. The builder adds the
@@ -355,7 +361,7 @@ use actix_web::{
     body::{BodySize, EitherBody, MessageBody},
     dev::{self, Service, ServiceRequest, ServiceResponse, Transform},
     http::{
-        Method, StatusCode, Version,
+        Method, StatusCode, Uri, Version,
         header::{CONTENT_TYPE, HeaderValue},
     },
     web::Bytes,
@@ -693,6 +699,42 @@ impl PrometheusMetrics {
         }
     }
 
+    // Records a request whose inner service returned an error instead of a response.
+    fn record_error(
+        &self,
+        error: &Error,
+        uri: &Uri,
+        pattern: Option<String>,
+        method: &Method,
+        version: Version,
+        clock: Instant,
+    ) {
+        let path = uri.path();
+        let was_path_matched = pattern.is_some() || self.matches(path, method);
+        let fallback_pattern = pattern.as_deref().unwrap_or(path);
+        let normalized_pattern = match &pattern {
+            Some(pattern) => self.normalize_pattern(pattern),
+            None => path.into(),
+        };
+        let endpoint = if pattern.is_none() || has_plain_params(&normalized_pattern) {
+            &normalized_pattern
+        } else {
+            fallback_pattern
+        };
+
+        self.update_metrics(
+            version,
+            endpoint,
+            fallback_pattern,
+            method,
+            // This is the response actix-web sends if no outer middleware handles the
+            // error. Its status can differ from ResponseError::status_code().
+            error.error_response().status(),
+            clock,
+            was_path_matched,
+        );
+    }
+
     fn metrics(&self) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         let mut buffer = vec![];
         TextEncoder::new().encode(&self.registry.gather(), &mut buffer)?;
@@ -813,6 +855,12 @@ pin_project! {
         fut: S::Future,
         time: Instant,
         inner: Arc<PrometheusMetrics>,
+        // An error does not carry its request, and holding an HttpRequest clone makes
+        // actix-web panic during routing. Keep only what the labels need.
+        uri: Uri,
+        pattern: Option<String>,
+        method: Method,
+        version: Version,
         _t: PhantomData<()>,
     }
 }
@@ -828,14 +876,29 @@ where
 
         let res = match ready!(this.fut.poll(cx)) {
             Ok(res) => res,
-            Err(e) => return Poll::Ready(Err(e)),
+            Err(e) => {
+                this.inner.record_error(
+                    &e,
+                    this.uri,
+                    this.pattern.take(),
+                    this.method,
+                    *this.version,
+                    *this.time,
+                );
+                return Poll::Ready(Err(e));
+            }
         };
 
         let time = *this.time;
         let req = res.request();
         let method = req.method().clone();
         let version = req.version();
-        let full_pattern = req.match_pattern();
+        // The pattern depends only on the path, which inner middleware can rewrite.
+        let full_pattern = if req.path() == this.uri.path() {
+            this.pattern.take()
+        } else {
+            req.match_pattern()
+        };
         let was_path_matched = full_pattern.is_some();
 
         // get metrics config for this specific route
@@ -956,6 +1019,20 @@ fn captures_match(mut pattern: &str, req: &actix_web::HttpRequest) -> bool {
     !pattern.contains(['{', '}'])
 }
 
+// Nested constraints such as {id:[0-9]{3}} leave stray braces after normalization.
+fn has_plain_params(mut pattern: &str) -> bool {
+    while let Some((prefix, rest)) = pattern.split_once('{') {
+        let Some((name, suffix)) = rest.split_once('}') else {
+            return false;
+        };
+        if prefix.contains('}') || name.contains('{') {
+            return false;
+        }
+        pattern = suffix;
+    }
+    !pattern.contains('}')
+}
+
 #[doc(hidden)]
 /// Middleware service for PrometheusMetrics
 pub struct PrometheusMetricsMiddleware<S> {
@@ -974,10 +1051,19 @@ where
     dev::forward_ready!(service);
 
     fn call(&self, req: ServiceRequest) -> Self::Future {
+        let uri = req.uri().clone();
+        let pattern = req.match_pattern();
+        let method = req.method().clone();
+        let version = req.version();
+
         LoggerResponse {
             fut: self.service.call(req),
             time: Instant::now(),
             inner: self.inner.clone(),
+            uri,
+            pattern,
+            method,
+            version,
             _t: PhantomData,
         }
     }
@@ -1373,6 +1459,119 @@ actix_web_prom_http_requests_total{endpoint=\"/resource/{id}\",method=\"GET\",st
         assert!(body.contains(
             "actix_web_prom_http_requests_total{endpoint=\"/resource/{id:[0-9]{3}}\",method=\"GET\",status=\"200\"} 1"
         ));
+    }
+
+    #[actix_web::test]
+    async fn middleware_records_errors_returned_before_routing() {
+        // The response status differs from status_code() on purpose.
+        #[derive(Debug)]
+        struct CustomError;
+
+        impl std::fmt::Display for CustomError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("custom error")
+            }
+        }
+
+        impl actix_web::ResponseError for CustomError {
+            fn error_response(&self) -> HttpResponse {
+                HttpResponse::ServiceUnavailable().finish()
+            }
+        }
+
+        let prometheus = PrometheusMetricsBuilder::new("api")
+            .mask_unmatched_patterns("UNKNOWN")
+            .exclude("/ping")
+            .build()
+            .unwrap();
+        let metrics = prometheus.clone();
+        let app = init_service(
+            App::new()
+                .service(web::resource("/resource/{id:[0-9]+}").to(HttpResponse::Ok))
+                .service(web::resource("/nested/{id:[0-9]{3}}").to(HttpResponse::Ok))
+                .service(web::resource("/ping").to(HttpResponse::Ok))
+                .wrap_fn(|_, _| ready(Err::<ServiceResponse, Error>(CustomError.into())))
+                .wrap(prometheus),
+        )
+        .await;
+
+        for uri in ["/resource/123", "/nested/123", "/not-real", "/ping"] {
+            let err = app
+                .call(TestRequest::with_uri(uri).to_request())
+                .await
+                .expect_err("the error must reach outer middleware");
+            assert!(err.as_error::<CustomError>().is_some());
+        }
+
+        let body = metrics.metrics().unwrap();
+        for endpoint in ["/resource/{id}", "/nested/{id:[0-9]{3}}", "UNKNOWN"] {
+            let labels = format!(r#"{{endpoint="{endpoint}",method="GET",status="503"}} 1"#);
+            assert!(
+                body.contains(&format!("api_http_requests_total{labels}")),
+                "{body}"
+            );
+            assert!(
+                body.contains(&format!("api_http_request_duration_seconds_count{labels}")),
+                "{body}"
+            );
+        }
+        assert!(!body.contains(r#"endpoint="/ping""#), "{body}");
+    }
+
+    #[actix_web::test]
+    async fn middleware_records_errors_returned_after_routing() {
+        let prometheus = PrometheusMetricsBuilder::new("api").build().unwrap();
+        let metrics = prometheus.clone();
+        let app = init_service(
+            App::new().wrap(prometheus).service(
+                web::resource("/resource/{id}")
+                    .wrap_fn(|_, _| {
+                        ready(Err::<ServiceResponse, _>(
+                            actix_web::error::ErrorUnauthorized("no"),
+                        ))
+                    })
+                    .to(HttpResponse::Ok),
+            ),
+        )
+        .await;
+
+        let res = app
+            .call(TestRequest::with_uri("/resource/123").to_request())
+            .await;
+        assert!(res.is_err());
+
+        let body = metrics.metrics().unwrap();
+        assert!(
+            body.contains(
+                r#"api_http_requests_total{endpoint="/resource/{id}",method="GET",status="401"} 1"#
+            ),
+            "{body}"
+        );
+    }
+
+    #[actix_web::test]
+    async fn middleware_uses_path_rewritten_by_inner_middleware() {
+        let prometheus = PrometheusMetricsBuilder::new("api").build().unwrap();
+        let metrics = prometheus.clone();
+        let app = init_service(
+            App::new()
+                .service(web::resource("/resource/{id}").to(HttpResponse::Ok))
+                .wrap(actix_web::middleware::NormalizePath::trim())
+                .wrap(prometheus),
+        )
+        .await;
+
+        let res = call_service(&app, TestRequest::with_uri("/resource/123/").to_request()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        read_body(res).await;
+
+        let body = metrics.metrics().unwrap();
+        assert!(
+            body.contains(
+                r#"api_http_requests_total{endpoint="/resource/{id}",method="GET",status="200"} 1"#
+            ),
+            "{body}"
+        );
     }
 
     #[actix_web::test]
