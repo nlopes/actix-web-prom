@@ -6,7 +6,7 @@
 
 The default histogram name changes from `http_requests_duration_seconds` to
 `http_request_duration_seconds` to match the [Prometheus naming guide](https://prometheus.io/docs/practices/naming/).
-The `http_requests_total` counter, labels and bucket boundaries stay the same.
+The `http_requests_total` counter name, label names and bucket boundaries stay the same.
 
 If you set a **custom name**, replace `http_requests_duration_seconds_name` with
 `http_request_duration_seconds_name` and keep the same argument. The old method
@@ -50,6 +50,14 @@ configuration to keep your other settings.
 
 Send a request to your application, then check `/metrics`. With this configuration
 you should still see `api_http_requests_duration_seconds_count`.
+
+### Route parameters with regex constraints
+
+If a regex contains braces, check your `endpoint` filters in queries and exclusions.
+For example, a successful request to `/y/2025` on the route `/y/{y:\d{4}}` now
+has the default label `endpoint="/y/{y}"`. If you keep `y` in
+`cardinality_keep_params`, the label is `endpoint="/y/2025"`.
+Responses with status 404 or 405 still use the original route pattern.
 
 ### Metrics route
 

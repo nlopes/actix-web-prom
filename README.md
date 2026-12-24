@@ -272,6 +272,10 @@ By default, actix-web-prom will provide metrics for the whole route with the lab
 This is great but you cannot differentiate metrics across languages (as there is only a limited set of them).
 Actix-web-prom can be configured to allow for more cardinality on some route params.
 
+The default label omits regex constraints. For example, a successful request to
+`/y/2025` on the route `/y/{y:\d{4}}` has the label `endpoint="/y/{y}"`.
+If you keep `y` in `cardinality_keep_params`, the label is `endpoint="/y/2025"`.
+
 For that you need to add a middleware to pass some [extensions data](https://blog.adamchalmers.com/what-are-extensions/), specifically the `MetricsConfig` struct that contains the list of params you want to keep cardinality on.
 
 ```rust

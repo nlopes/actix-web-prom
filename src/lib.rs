@@ -272,6 +272,10 @@ By default, actix-web-prom will provide metrics for the whole route with the lab
 This is great but you cannot differentiate metrics across languages (as there is only a limited set of them).
 Actix-web-prom can be configured to allow for more cardinality on some route params.
 
+The default label omits regex constraints. For example, a successful request to
+`/y/2025` on the route `/y/{y:\d{4}}` has the label `endpoint="/y/{y}"`.
+If you keep `y` in `cardinality_keep_params`, the label is `endpoint="/y/2025"`.
+
 For that you need to add a middleware to pass some [extensions data](https://blog.adamchalmers.com/what-are-extensions/), specifically the `MetricsConfig` struct that contains the list of params you want to keep cardinality on.
 
 ```rust
@@ -391,6 +395,7 @@ api_http_request_duration_seconds_sum{endpoint="UNKNOWN",method="GET",status="40
 #![deny(missing_docs)]
 
 use log::{error, warn};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::future::{Future, Ready, ready};
 use std::marker::PhantomData;
@@ -415,11 +420,8 @@ use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounterVec, Opts, Registry, TextEncoder,
 };
 
-use regex::{Regex, RegexSet};
+use regex::RegexSet;
 use strfmt::strfmt;
-
-// Lazily initialized regex to strip regex constraints from path patterns
-// e.g., {tail:.*} -> {tail}, {id:[0-9]+} -> {id}
 
 /// `MetricsConfig` define middleware and config struct to change the behaviour of the metrics
 /// struct to define some particularities
@@ -575,7 +577,6 @@ impl PrometheusMetricsBuilder {
             .register(Box::new(http_request_duration_seconds.clone()))?;
 
         let exclude_regex = RegexSet::new(self.exclude_regex)?;
-        let constraint_re = Regex::new(r"\{(\w+):[^}]+\}").ok();
 
         Ok(PrometheusMetrics {
             http_requests_total,
@@ -589,7 +590,6 @@ impl PrometheusMetricsBuilder {
             exclude_status: self.exclude_status,
             enable_http_version_label: self.metrics_configuration.labels.version.is_some(),
             unmatched_patterns_mask: self.unmatched_patterns_mask,
-            constraint_re,
         })
     }
 }
@@ -734,7 +734,6 @@ pub struct PrometheusMetrics {
     pub(crate) exclude_status: HashSet<StatusCode>,
     pub(crate) enable_http_version_label: bool,
     pub(crate) unmatched_patterns_mask: Option<String>,
-    pub(crate) constraint_re: Option<Regex>,
 }
 
 impl PrometheusMetrics {
@@ -783,13 +782,6 @@ impl PrometheusMetrics {
         }
     }
 
-    fn normalize_pattern<'a>(&self, pattern: &'a str) -> std::borrow::Cow<'a, str> {
-        match &self.constraint_re {
-            Some(re) => re.replace_all(pattern, "{$1}"),
-            None => std::borrow::Cow::Borrowed(pattern),
-        }
-    }
-
     // Records a request whose inner service returned an error instead of a response.
     fn record_error(
         &self,
@@ -803,19 +795,13 @@ impl PrometheusMetrics {
         let path = uri.path();
         let was_path_matched = pattern.is_some() || self.matches(path, method);
         let fallback_pattern = pattern.as_deref().unwrap_or(path);
-        let normalized_pattern = match &pattern {
-            Some(pattern) => self.normalize_pattern(pattern),
-            None => path.into(),
-        };
-        let endpoint = if pattern.is_none() || has_plain_params(&normalized_pattern) {
-            &normalized_pattern
-        } else {
-            fallback_pattern
-        };
+        let endpoint = pattern
+            .as_deref()
+            .map_or(Cow::Borrowed(path), normalize_pattern);
 
         self.update_metrics(
             version,
-            endpoint,
+            &endpoint,
             fallback_pattern,
             method,
             // Do not call error_response() here. InternalError::from_response gives out its
@@ -1003,7 +989,7 @@ where
         let mixed_pattern = match full_pattern {
             None => path.clone(),
             Some(full_pattern) => {
-                let normalized_pattern = this.inner.normalize_pattern(&full_pattern);
+                let normalized_pattern = normalize_pattern(&full_pattern);
                 if params_keep_path_cardinality.is_empty()
                     && captures_match(&normalized_pattern, req)
                 {
@@ -1075,8 +1061,40 @@ where
     }
 }
 
+// Actix counts nested braces when it looks for the end of a parameter.
+// In {year:\d{4}}, only the outer closing brace belongs to the placeholder.
+fn normalize_pattern(pattern: &str) -> Cow<'_, str> {
+    if !pattern.contains(':') {
+        return Cow::Borrowed(pattern);
+    }
+
+    let mut normalized = String::with_capacity(pattern.len());
+    let mut depth = 0usize;
+    let mut in_constraint = false;
+    for ch in pattern.chars() {
+        match ch {
+            '{' => depth += 1,
+            ':' if depth == 1 => in_constraint = true,
+            '}' if depth == 0 => return Cow::Borrowed(pattern),
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    in_constraint = false;
+                }
+            }
+            _ => {}
+        }
+        if !in_constraint {
+            normalized.push(ch);
+        }
+    }
+    if depth != 0 {
+        return Cow::Borrowed(pattern);
+    }
+    Cow::Owned(normalized)
+}
+
 // Guards and aliases can leave match_pattern() and match_info() out of sync.
-// Let strfmt handle missing names and stray braces left by nested constraints.
 fn captures_match(mut pattern: &str, req: &actix_web::HttpRequest) -> bool {
     for (key, _) in req.match_info().iter() {
         let Some((prefix, rest)) = pattern.split_once('{') else {
@@ -1091,20 +1109,6 @@ fn captures_match(mut pattern: &str, req: &actix_web::HttpRequest) -> bool {
         pattern = suffix;
     }
     !pattern.contains(['{', '}'])
-}
-
-// Nested constraints such as {id:[0-9]{3}} leave stray braces after normalization.
-fn has_plain_params(mut pattern: &str) -> bool {
-    while let Some((prefix, rest)) = pattern.split_once('{') {
-        let Some((name, suffix)) = rest.split_once('}') else {
-            return false;
-        };
-        if prefix.contains('}') || name.contains('{') {
-            return false;
-        }
-        pattern = suffix;
-    }
-    !pattern.contains('}')
 }
 
 #[doc(hidden)]
@@ -1204,15 +1208,20 @@ mod tests {
 
     #[test]
     fn normalize_pattern_strips_constraints() {
-        // If the regex pattern is ever changed to an invalid one, constraint_re
-        // will be None and normalization silently degrades — this catches that.
-        let prom = PrometheusMetricsBuilder::new("actix_web_prom")
-            .build()
-            .unwrap();
-        assert_eq!(prom.normalize_pattern("/api/{tail:.*}"), "/api/{tail}");
-        assert_eq!(prom.normalize_pattern("/users/{id:[0-9]+}"), "/users/{id}");
-        assert_eq!(prom.normalize_pattern("/plain/{name}"), "/plain/{name}");
-        assert_eq!(prom.normalize_pattern("/no/params"), "/no/params");
+        assert_eq!(normalize_pattern("/api/{tail:.*}"), "/api/{tail}");
+        assert_eq!(normalize_pattern("/users/{id:[0-9]+}"), "/users/{id}");
+        assert_eq!(normalize_pattern(r"/y/{y:\d{4}}"), "/y/{y}");
+        assert_eq!(
+            normalize_pattern(r"/time:{t:\d{2}:\d{2}}/{zone}"),
+            "/time:{t}/{zone}"
+        );
+        assert_eq!(normalize_pattern(r"/{code:\{\d{4}\}}"), "/{code}");
+        assert_eq!(
+            normalize_pattern(r"/{date:\d{4}-\d{2}-\d{2}}/{id:[a-z]{2,5}}"),
+            "/{date}/{id}"
+        );
+        assert_eq!(normalize_pattern("/plain/{name}"), "/plain/{name}");
+        assert_eq!(normalize_pattern("/no/params"), "/no/params");
     }
 
     #[actix_web::test]
@@ -1608,19 +1617,35 @@ actix_web_prom_http_requests_total{endpoint=\"/resource/{id}\",method=\"GET\",st
         let app = init_service(
             App::new()
                 .wrap(prometheus)
-                .service(web::resource("/resource/{id:[0-9]{3}}").to(HttpResponse::Ok)),
+                .service(web::resource("/resource/{id:[0-9]{3}}").to(HttpResponse::Ok))
+                .service(web::resource(r"/y/{y:\d{4}}").to(HttpResponse::Ok))
+                .service(
+                    web::resource(r"/y/{y:\d{4}}/{month:\d{1,2}}")
+                        .wrap_fn(|req, srv| {
+                            req.extensions_mut().insert(MetricsConfig {
+                                cardinality_keep_params: vec!["y".to_string()],
+                            });
+                            srv.call(req)
+                        })
+                        .to(HttpResponse::Ok),
+                ),
         )
         .await;
 
-        let res = call_service(&app, TestRequest::with_uri("/resource/123").to_request()).await;
-        assert!(res.status().is_success());
-        assert_eq!(read_body(res).await, "");
+        for uri in ["/resource/123", "/y/2025", "/y/2025/12"] {
+            let res = call_service(&app, TestRequest::with_uri(uri).to_request()).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            read_body(res).await;
+        }
 
         let res = call_and_read_body(&app, TestRequest::with_uri("/metrics").to_request()).await;
-        let body = String::from_utf8(res.to_vec()).unwrap();
-        assert!(body.contains(
-            "actix_web_prom_http_requests_total{endpoint=\"/resource/{id:[0-9]{3}}\",method=\"GET\",status=\"200\"} 1"
-        ));
+        let body = std::str::from_utf8(&res).unwrap();
+        for endpoint in ["/resource/{id}", "/y/{y}", "/y/2025/{month}"] {
+            let line = format!(
+                r#"actix_web_prom_http_requests_total{{endpoint="{endpoint}",method="GET",status="200"}} 1"#
+            );
+            assert!(body.contains(&line), "{body}");
+        }
     }
 
     #[actix_web::test]
@@ -1665,7 +1690,7 @@ actix_web_prom_http_requests_total{endpoint=\"/resource/{id}\",method=\"GET\",st
         }
 
         let body = metrics.metrics().unwrap();
-        for endpoint in ["/resource/{id}", "/nested/{id:[0-9]{3}}", "UNKNOWN"] {
+        for endpoint in ["/resource/{id}", "/nested/{id}", "UNKNOWN"] {
             let labels = format!(r#"{{endpoint="{endpoint}",method="GET",status="503"}} 1"#);
             assert!(
                 body.contains(&format!("api_http_requests_total{labels}")),
