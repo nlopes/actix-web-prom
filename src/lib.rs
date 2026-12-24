@@ -122,8 +122,10 @@ Middleware, guards and scopes then apply to `/metrics` as they do to any other r
 can also register the handler on a different `HttpServer`, for example on a private port.
 
 ## Features
-If you enable `process` feature of this crate, default process metrics will also be collected.
-[Default process metrics](https://prometheus.io/docs/instrumenting/writing_clientlibs/#process-metrics)
+
+On Linux, the `process` feature adds the [default process metrics](https://prometheus.io/docs/instrumenting/writing_clientlibs/#process-metrics)
+that your registry does not already provide. To include other metrics from the Prometheus
+default registry, pass `.registry(prometheus::default_registry().clone())` to the builder.
 
 ```shell
 # HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.
@@ -813,15 +815,25 @@ impl PrometheusMetrics {
     }
 
     fn metrics(&self) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let families = self.registry.gather();
+        let encoder = TextEncoder::new();
         let mut buffer = vec![];
-        TextEncoder::new().encode(&self.registry.gather(), &mut buffer)?;
+        encoder.encode(&families, &mut buffer)?;
 
-        #[cfg(feature = "process")]
+        #[cfg(all(feature = "process", target_os = "linux"))]
         {
-            let mut process_metrics = vec![];
-            TextEncoder::new().encode(&prometheus::gather(), &mut process_metrics)?;
+            use prometheus::{core::Collector, process_collector::ProcessCollector};
+            use std::sync::LazyLock;
 
-            buffer.extend_from_slice(&process_metrics);
+            // The default registry already includes a process collector. A custom
+            // registry can also supply some or all of these families.
+            static PROCESS: LazyLock<ProcessCollector> = LazyLock::new(ProcessCollector::for_self);
+            let missing = |name: &str| !families.iter().any(|family| family.name() == name);
+            if PROCESS.desc().iter().any(|desc| missing(&desc.fq_name)) {
+                let mut extra = PROCESS.collect();
+                extra.retain(|family| missing(family.name()));
+                encoder.encode(&extra, &mut buffer)?;
+            }
         }
 
         Ok(String::from_utf8(buffer)?)

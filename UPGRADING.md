@@ -59,6 +59,13 @@ has the default label `endpoint="/y/{y}"`. If you keep `y` in
 `cardinality_keep_params`, the label is `endpoint="/y/2025"`.
 Responses with status 404 or 405 still use the original route pattern.
 
+### Process metrics
+
+If you enable `process`, the middleware now reads only the registry you configure
+and adds any missing process metrics on Linux. If you also need metrics that you
+registered globally, pass `.registry(prometheus::default_registry().clone())` to
+the builder or register those metrics with your own registry.
+
 ### Metrics route
 
 You don't need to change anything if `.endpoint("/metrics")` works for you.

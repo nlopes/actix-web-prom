@@ -126,8 +126,10 @@ Middleware, guards and scopes then apply to `/metrics` as they do to any other r
 can also register the handler on a different `HttpServer`, for example on a private port.
 
 ### Features
-If you enable `process` feature of this crate, default process metrics will also be collected.
-[Default process metrics](https://prometheus.io/docs/instrumenting/writing_clientlibs/#process-metrics)
+
+On Linux, the `process` feature adds the [default process metrics](https://prometheus.io/docs/instrumenting/writing_clientlibs/#process-metrics)
+that your registry does not already provide. To include other metrics from the Prometheus
+default registry, pass `.registry(prometheus::default_registry().clone())` to the builder.
 
 ```shell
 # HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.
