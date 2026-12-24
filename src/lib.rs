@@ -398,7 +398,7 @@ api_http_request_duration_seconds_sum{endpoint="UNKNOWN",method="GET",status="40
 
 use log::{error, warn};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::{Future, Ready, ready};
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -423,13 +423,14 @@ use prometheus::{
 };
 
 use regex::RegexSet;
-use strfmt::strfmt;
+use strfmt::{FmtError, strfmt_map};
 
 /// `MetricsConfig` define middleware and config struct to change the behaviour of the metrics
 /// struct to define some particularities
 #[derive(Debug, Clone)]
 pub struct MetricsConfig {
-    /// list of params where the cardinality matters
+    /// Parameter names whose values appear in the endpoint label. If a scope and
+    /// a resource use the same name, each occurrence keeps its own value.
     pub cardinality_keep_params: Vec<String>,
 }
 
@@ -987,46 +988,15 @@ where
         let full_pattern = req.match_pattern();
         let was_path_matched = full_pattern.is_some();
 
-        // get metrics config for this specific route
-        // piece of code to allow for more cardinality
-        let params_keep_path_cardinality = match req.extensions_mut().get::<MetricsConfig>() {
-            Some(config) => config.cardinality_keep_params.clone(),
-            None => vec![],
-        };
-
         let path = req.path().to_string();
         let fallback_pattern = full_pattern.clone().unwrap_or(path.clone());
 
-        // mixed_pattern is the final path used as label value in metrics
         let mixed_pattern = match full_pattern {
             None => path.clone(),
-            Some(full_pattern) => {
-                let normalized_pattern = normalize_pattern(&full_pattern);
-                if params_keep_path_cardinality.is_empty()
-                    && captures_match(&normalized_pattern, req)
-                {
-                    normalized_pattern.into_owned()
-                } else {
-                    let mut params: HashMap<String, String> = HashMap::new();
-
-                    for (key, val) in req.match_info().iter() {
-                        if params_keep_path_cardinality.contains(&key.to_string()) {
-                            params.insert(key.to_string(), val.to_string());
-                            continue;
-                        }
-                        params.insert(key.to_string(), format!("{{{key}}}"));
-                    }
-
-                    if let Ok(mixed_cardinality_pattern) = strfmt(&normalized_pattern, &params) {
-                        mixed_cardinality_pattern
-                    } else {
-                        warn!(
-                            "Cannot build mixed cardinality pattern {full_pattern}, with params {params:?}"
-                        );
-                        full_pattern
-                    }
-                }
-            }
+            Some(pattern) => format_pattern(&pattern, req).unwrap_or_else(|err| {
+                warn!("Cannot build mixed cardinality pattern {pattern}: {err}");
+                pattern
+            }),
         };
 
         let inner = this.inner.clone();
@@ -1104,6 +1074,34 @@ fn normalize_pattern(pattern: &str) -> Cow<'_, str> {
         return Cow::Borrowed(pattern);
     }
     Cow::Owned(normalized)
+}
+
+fn format_pattern(pattern: &str, req: &actix_web::HttpRequest) -> strfmt::Result<String> {
+    let pattern = normalize_pattern(pattern);
+    let extensions = req.extensions();
+    let keep = extensions
+        .get::<MetricsConfig>()
+        .map(|config| config.cardinality_keep_params.as_slice())
+        .unwrap_or_default();
+    if keep.is_empty() && captures_match(&pattern, req) {
+        return Ok(pattern.into_owned());
+    }
+
+    // Aliases can reorder names, and nested scopes can reuse them.
+    let mut captures: HashMap<_, VecDeque<_>> = HashMap::new();
+    for (name, value) in req.match_info().iter() {
+        captures.entry(name).or_default().push_back(value);
+    }
+    strfmt_map(&pattern, |mut field| {
+        let name = field.key;
+        let missing = || FmtError::KeyError(name.to_owned());
+        let values = captures.get_mut(name).ok_or_else(missing)?;
+        if keep.iter().any(|key| key == name) {
+            field.str(values.pop_front().ok_or_else(missing)?)
+        } else {
+            field.str(&format!("{{{name}}}"))
+        }
+    })
 }
 
 // Guards and aliases can leave match_pattern() and match_info() out of sync.
@@ -1655,6 +1653,50 @@ actix_web_prom_http_requests_total{endpoint=\"/resource/{id}\",method=\"GET\",st
         for endpoint in ["/resource/{id}", "/y/{y}", "/y/2025/{month}"] {
             let line = format!(
                 r#"actix_web_prom_http_requests_total{{endpoint="{endpoint}",method="GET",status="200"}} 1"#
+            );
+            assert!(body.contains(&line), "{body}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn middleware_keeps_repeated_parameters_in_scope_order() {
+        let prometheus = PrometheusMetricsBuilder::new("api")
+            .endpoint("/metrics")
+            .build()
+            .unwrap();
+        let app = init_service(
+            App::new().wrap(prometheus).service(
+                web::scope(r"/a/{id:\d{2}}")
+                    .service(web::resource("/b/{id}").to(HttpResponse::Ok))
+                    .service(web::resource(["/old/{id}", "/new/{name}"]).to(HttpResponse::Ok)),
+            ),
+        )
+        .await;
+
+        let cases = [
+            ("/a/12/b/345", true, "/a/12/b/345"),
+            ("/a/67/b/345", true, "/a/67/b/345"),
+            // The alias has only one id capture for two placeholders.
+            ("/a/12/new/345", true, r"/a/{id:\\d{2}}/old/{id}"),
+            ("/a/12/new/345", false, "/a/{id}/old/{id}"),
+        ];
+        for (path, keep_id, _) in cases {
+            let req = TestRequest::with_uri(path).to_request();
+            if keep_id {
+                req.extensions_mut().insert(MetricsConfig {
+                    cardinality_keep_params: vec!["id".to_string()],
+                });
+            }
+            let res = call_service(&app, req).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            read_body(res).await;
+        }
+
+        let body = call_and_read_body(&app, TestRequest::with_uri("/metrics").to_request()).await;
+        let body = std::str::from_utf8(&body).unwrap();
+        for (_, _, endpoint) in cases {
+            let line = format!(
+                r#"api_http_requests_total{{endpoint="{endpoint}",method="GET",status="200"}} 1"#
             );
             assert!(body.contains(&line), "{body}");
         }
