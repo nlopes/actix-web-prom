@@ -1045,39 +1045,47 @@ where
 
 // Actix counts nested braces when it looks for the end of a parameter.
 // In {year:\d{4}}, only the outer closing brace belongs to the placeholder.
+fn split_param(pattern: &str) -> Option<(&str, &str, &str)> {
+    let (prefix, rest) = pattern.split_once('{')?;
+    if prefix.contains('}') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let end = rest.find(|ch| {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    })?;
+    Some((prefix, &rest[..end], &rest[end + 1..]))
+}
+
 fn normalize_pattern(pattern: &str) -> Cow<'_, str> {
     if !pattern.contains(':') {
         return Cow::Borrowed(pattern);
     }
 
     let mut normalized = String::with_capacity(pattern.len());
-    let mut depth = 0usize;
-    let mut in_constraint = false;
-    for ch in pattern.chars() {
-        match ch {
-            '{' => depth += 1,
-            ':' if depth == 1 => in_constraint = true,
-            '}' if depth == 0 => return Cow::Borrowed(pattern),
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    in_constraint = false;
-                }
-            }
-            _ => {}
-        }
-        if !in_constraint {
-            normalized.push(ch);
-        }
+    let mut suffix = pattern;
+    while let Some((prefix, param, rest)) = split_param(suffix) {
+        let name = param.split_once(':').map_or(param, |(name, _)| name);
+        normalized.push_str(prefix);
+        normalized.push('{');
+        normalized.push_str(name);
+        normalized.push('}');
+        suffix = rest;
     }
-    if depth != 0 {
+    if suffix.contains(['{', '}']) {
         return Cow::Borrowed(pattern);
     }
+    normalized.push_str(suffix);
     Cow::Owned(normalized)
 }
 
-fn format_pattern(pattern: &str, req: &actix_web::HttpRequest) -> strfmt::Result<String> {
-    let pattern = normalize_pattern(pattern);
+fn format_pattern(route: &str, req: &actix_web::HttpRequest) -> strfmt::Result<String> {
+    let pattern = normalize_pattern(route);
     let extensions = req.extensions();
     let keep = extensions
         .get::<MetricsConfig>()
@@ -1089,7 +1097,7 @@ fn format_pattern(pattern: &str, req: &actix_web::HttpRequest) -> strfmt::Result
 
     // Aliases can reorder names, and nested scopes can reuse them.
     let mut captures: HashMap<_, VecDeque<_>> = HashMap::new();
-    for (name, value) in req.match_info().iter() {
+    for (name, value) in route_params(route, req) {
         captures.entry(name).or_default().push_back(value);
     }
     strfmt_map(&pattern, |mut field| {
@@ -1104,16 +1112,42 @@ fn format_pattern(pattern: &str, req: &actix_web::HttpRequest) -> strfmt::Result
     })
 }
 
+// Actix yields each parameter followed by any named groups in its constraint.
+// Those groups are slices of the parameter, even when their names also occur
+// elsewhere in the route.
+fn route_params<'a>(
+    mut route: &str,
+    req: &'a actix_web::HttpRequest,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let mut previous: Option<(&str, &str)> = None;
+    req.match_info().iter().filter(move |&(name, value)| {
+        if let Some((field, param)) = previous {
+            let outer = param.as_bytes().as_ptr_range();
+            if outer.contains(&value.as_ptr()) {
+                return false;
+            }
+            // An empty group at the end shares its position with an adjacent parameter.
+            if value.is_empty()
+                && value.as_ptr() == outer.end
+                && (field.contains(&format!("?P<{name}>")) || field.contains(&format!("?<{name}>")))
+            {
+                return false;
+            }
+        }
+        let (_, field, rest) = split_param(route).unwrap_or_default();
+        route = rest;
+        previous = Some((field, value));
+        true
+    })
+}
+
 // Guards and aliases can leave match_pattern() and match_info() out of sync.
 fn captures_match(mut pattern: &str, req: &actix_web::HttpRequest) -> bool {
     for (key, _) in req.match_info().iter() {
-        let Some((prefix, rest)) = pattern.split_once('{') else {
+        let Some((_, name, suffix)) = split_param(pattern) else {
             return false;
         };
-        let Some((name, suffix)) = rest.split_once('}') else {
-            return false;
-        };
-        if prefix.contains('}') || name != key {
+        if name != key {
             return false;
         }
         pattern = suffix;
@@ -1232,6 +1266,10 @@ mod tests {
         );
         assert_eq!(normalize_pattern("/plain/{name}"), "/plain/{name}");
         assert_eq!(normalize_pattern("/no/params"), "/no/params");
+        assert_eq!(normalize_pattern(r"/{y:\d{4}}/été"), "/{y}/été");
+        for malformed in ["/{id:.*", "/{id:.*}}", "/}/{id:.*}"] {
+            assert_eq!(normalize_pattern(malformed), malformed);
+        }
     }
 
     #[actix_web::test]
@@ -1699,6 +1737,60 @@ actix_web_prom_http_requests_total{endpoint=\"/resource/{id}\",method=\"GET\",st
                 r#"api_http_requests_total{{endpoint="{endpoint}",method="GET",status="200"}} 1"#
             );
             assert!(body.contains(&line), "{body}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn middleware_ignores_named_captures_inside_route_constraints() {
+        let prometheus = PrometheusMetricsBuilder::new("api")
+            .endpoint("/metrics")
+            .build()
+            .unwrap();
+        let app = init_service(
+            App::new()
+                .wrap(prometheus)
+                .service(
+                    web::scope("/org/{slug:(?P<id>[0-9]+)-[a-z]+}")
+                        .service(web::resource("/events/{id}").to(HttpResponse::Ok)),
+                )
+                .service(
+                    web::scope("/team/{slug:[a-z]+(?P<id>[0-9]*)}")
+                        .service(web::resource("/events/{id}").to(HttpResponse::Ok))
+                        .service(
+                            web::resource([
+                                "/old/{prefix}/{id}",
+                                "/pair/{prefix:[a-z]+}{id:[0-9]*}",
+                            ])
+                            .to(HttpResponse::Ok),
+                        ),
+                ),
+        )
+        .await;
+
+        let cases = [
+            ("/org/12-test/events/345", "/org/{slug}/events/345"),
+            ("/org/12-test/events/234", "/org/{slug}/events/234"),
+            ("/org/45-test/events/45", "/org/{slug}/events/45"),
+            ("/team/test/events/345", "/team/{slug}/events/345"),
+            ("/team/test/pair/word", "/team/{slug}/old/{prefix}/"),
+        ];
+        for (uri, _) in cases {
+            let req = TestRequest::with_uri(uri).to_request();
+            req.extensions_mut().insert(MetricsConfig {
+                cardinality_keep_params: vec!["id".to_string()],
+            });
+            let res = call_service(&app, req).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            read_body(res).await;
+        }
+
+        let body = call_and_read_body(&app, TestRequest::with_uri("/metrics").to_request()).await;
+        let body = std::str::from_utf8(&body).unwrap();
+        for (_, endpoint) in cases {
+            let line = format!(
+                r#"api_http_requests_total{{endpoint="{endpoint}",method="GET",status="200"}} 1"#
+            );
+            assert!(body.lines().any(|metric| metric == line), "{body}");
         }
     }
 
