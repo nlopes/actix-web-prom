@@ -126,8 +126,10 @@ Middleware, guards and scopes then apply to `/metrics` as they do to any other r
 can also register the handler on a different `HttpServer`, for example on a private port.
 
 ### Features
-If you enable `process` feature of this crate, default process metrics will also be collected.
-[Default process metrics](https://prometheus.io/docs/instrumenting/writing_clientlibs/#process-metrics)
+
+On Linux, the `process` feature adds the [default process metrics](https://prometheus.io/docs/instrumenting/writing_clientlibs/#process-metrics)
+that your registry does not already provide. To include other metrics from the Prometheus
+default registry, pass `.registry(prometheus::default_registry().clone())` to the builder.
 
 ```shell
 # HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.
@@ -271,6 +273,10 @@ Let's say you have on your app a route to fetch posts by language and by slug `G
 By default, actix-web-prom will provide metrics for the whole route with the label `endpoint` set to the pattern `/posts/{language}/{slug}`.
 This is great but you cannot differentiate metrics across languages (as there is only a limited set of them).
 Actix-web-prom can be configured to allow for more cardinality on some route params.
+
+The default label omits regex constraints. For example, a successful request to
+`/y/2025` on the route `/y/{y:\d{4}}` has the label `endpoint="/y/{y}"`.
+If you keep `y` in `cardinality_keep_params`, the label is `endpoint="/y/2025"`.
 
 For that you need to add a middleware to pass some [extensions data](https://blog.adamchalmers.com/what-are-extensions/), specifically the `MetricsConfig` struct that contains the list of params you want to keep cardinality on.
 

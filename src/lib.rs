@@ -122,8 +122,10 @@ Middleware, guards and scopes then apply to `/metrics` as they do to any other r
 can also register the handler on a different `HttpServer`, for example on a private port.
 
 ## Features
-If you enable `process` feature of this crate, default process metrics will also be collected.
-[Default process metrics](https://prometheus.io/docs/instrumenting/writing_clientlibs/#process-metrics)
+
+On Linux, the `process` feature adds the [default process metrics](https://prometheus.io/docs/instrumenting/writing_clientlibs/#process-metrics)
+that your registry does not already provide. To include other metrics from the Prometheus
+default registry, pass `.registry(prometheus::default_registry().clone())` to the builder.
 
 ```shell
 # HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.
@@ -272,6 +274,10 @@ By default, actix-web-prom will provide metrics for the whole route with the lab
 This is great but you cannot differentiate metrics across languages (as there is only a limited set of them).
 Actix-web-prom can be configured to allow for more cardinality on some route params.
 
+The default label omits regex constraints. For example, a successful request to
+`/y/2025` on the route `/y/{y:\d{4}}` has the label `endpoint="/y/{y}"`.
+If you keep `y` in `cardinality_keep_params`, the label is `endpoint="/y/2025"`.
+
 For that you need to add a middleware to pass some [extensions data](https://blog.adamchalmers.com/what-are-extensions/), specifically the `MetricsConfig` struct that contains the list of params you want to keep cardinality on.
 
 ```rust
@@ -391,7 +397,8 @@ api_http_request_duration_seconds_sum{endpoint="UNKNOWN",method="GET",status="40
 #![deny(missing_docs)]
 
 use log::{error, warn};
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::{Future, Ready, ready};
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -415,17 +422,15 @@ use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounterVec, Opts, Registry, TextEncoder,
 };
 
-use regex::{Regex, RegexSet};
-use strfmt::strfmt;
-
-// Lazily initialized regex to strip regex constraints from path patterns
-// e.g., {tail:.*} -> {tail}, {id:[0-9]+} -> {id}
+use regex::RegexSet;
+use strfmt::{FmtError, strfmt_map};
 
 /// `MetricsConfig` define middleware and config struct to change the behaviour of the metrics
 /// struct to define some particularities
 #[derive(Debug, Clone)]
 pub struct MetricsConfig {
-    /// list of params where the cardinality matters
+    /// Parameter names whose values appear in the endpoint label. If a scope and
+    /// a resource use the same name, each occurrence keeps its own value.
     pub cardinality_keep_params: Vec<String>,
 }
 
@@ -575,7 +580,6 @@ impl PrometheusMetricsBuilder {
             .register(Box::new(http_request_duration_seconds.clone()))?;
 
         let exclude_regex = RegexSet::new(self.exclude_regex)?;
-        let constraint_re = Regex::new(r"\{(\w+):[^}]+\}").ok();
 
         Ok(PrometheusMetrics {
             http_requests_total,
@@ -589,7 +593,6 @@ impl PrometheusMetricsBuilder {
             exclude_status: self.exclude_status,
             enable_http_version_label: self.metrics_configuration.labels.version.is_some(),
             unmatched_patterns_mask: self.unmatched_patterns_mask,
-            constraint_re,
         })
     }
 }
@@ -734,7 +737,6 @@ pub struct PrometheusMetrics {
     pub(crate) exclude_status: HashSet<StatusCode>,
     pub(crate) enable_http_version_label: bool,
     pub(crate) unmatched_patterns_mask: Option<String>,
-    pub(crate) constraint_re: Option<Regex>,
 }
 
 impl PrometheusMetrics {
@@ -783,13 +785,6 @@ impl PrometheusMetrics {
         }
     }
 
-    fn normalize_pattern<'a>(&self, pattern: &'a str) -> std::borrow::Cow<'a, str> {
-        match &self.constraint_re {
-            Some(re) => re.replace_all(pattern, "{$1}"),
-            None => std::borrow::Cow::Borrowed(pattern),
-        }
-    }
-
     // Records a request whose inner service returned an error instead of a response.
     fn record_error(
         &self,
@@ -803,19 +798,13 @@ impl PrometheusMetrics {
         let path = uri.path();
         let was_path_matched = pattern.is_some() || self.matches(path, method);
         let fallback_pattern = pattern.as_deref().unwrap_or(path);
-        let normalized_pattern = match &pattern {
-            Some(pattern) => self.normalize_pattern(pattern),
-            None => path.into(),
-        };
-        let endpoint = if pattern.is_none() || has_plain_params(&normalized_pattern) {
-            &normalized_pattern
-        } else {
-            fallback_pattern
-        };
+        let endpoint = pattern
+            .as_deref()
+            .map_or(Cow::Borrowed(path), normalize_pattern);
 
         self.update_metrics(
             version,
-            endpoint,
+            &endpoint,
             fallback_pattern,
             method,
             // Do not call error_response() here. InternalError::from_response gives out its
@@ -827,15 +816,25 @@ impl PrometheusMetrics {
     }
 
     fn metrics(&self) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let families = self.registry.gather();
+        let encoder = TextEncoder::new();
         let mut buffer = vec![];
-        TextEncoder::new().encode(&self.registry.gather(), &mut buffer)?;
+        encoder.encode(&families, &mut buffer)?;
 
-        #[cfg(feature = "process")]
+        #[cfg(all(feature = "process", target_os = "linux"))]
         {
-            let mut process_metrics = vec![];
-            TextEncoder::new().encode(&prometheus::gather(), &mut process_metrics)?;
+            use prometheus::{core::Collector, process_collector::ProcessCollector};
+            use std::sync::LazyLock;
 
-            buffer.extend_from_slice(&process_metrics);
+            // The default registry already includes a process collector. A custom
+            // registry can also supply some or all of these families.
+            static PROCESS: LazyLock<ProcessCollector> = LazyLock::new(ProcessCollector::for_self);
+            let missing = |name: &str| !families.iter().any(|family| family.name() == name);
+            if PROCESS.desc().iter().any(|desc| missing(&desc.fq_name)) {
+                let mut extra = PROCESS.collect();
+                extra.retain(|family| missing(family.name()));
+                encoder.encode(&extra, &mut buffer)?;
+            }
         }
 
         Ok(String::from_utf8(buffer)?)
@@ -989,46 +988,15 @@ where
         let full_pattern = req.match_pattern();
         let was_path_matched = full_pattern.is_some();
 
-        // get metrics config for this specific route
-        // piece of code to allow for more cardinality
-        let params_keep_path_cardinality = match req.extensions_mut().get::<MetricsConfig>() {
-            Some(config) => config.cardinality_keep_params.clone(),
-            None => vec![],
-        };
-
         let path = req.path().to_string();
         let fallback_pattern = full_pattern.clone().unwrap_or(path.clone());
 
-        // mixed_pattern is the final path used as label value in metrics
         let mixed_pattern = match full_pattern {
             None => path.clone(),
-            Some(full_pattern) => {
-                let normalized_pattern = this.inner.normalize_pattern(&full_pattern);
-                if params_keep_path_cardinality.is_empty()
-                    && captures_match(&normalized_pattern, req)
-                {
-                    normalized_pattern.into_owned()
-                } else {
-                    let mut params: HashMap<String, String> = HashMap::new();
-
-                    for (key, val) in req.match_info().iter() {
-                        if params_keep_path_cardinality.contains(&key.to_string()) {
-                            params.insert(key.to_string(), val.to_string());
-                            continue;
-                        }
-                        params.insert(key.to_string(), format!("{{{key}}}"));
-                    }
-
-                    if let Ok(mixed_cardinality_pattern) = strfmt(&normalized_pattern, &params) {
-                        mixed_cardinality_pattern
-                    } else {
-                        warn!(
-                            "Cannot build mixed cardinality pattern {full_pattern}, with params {params:?}"
-                        );
-                        full_pattern
-                    }
-                }
-            }
+            Some(pattern) => format_pattern(&pattern, req).unwrap_or_else(|err| {
+                warn!("Cannot build mixed cardinality pattern {pattern}: {err}");
+                pattern
+            }),
         };
 
         let inner = this.inner.clone();
@@ -1075,36 +1043,116 @@ where
     }
 }
 
+// Actix counts nested braces when it looks for the end of a parameter.
+// In {year:\d{4}}, only the outer closing brace belongs to the placeholder.
+fn split_param(pattern: &str) -> Option<(&str, &str, &str)> {
+    let (prefix, rest) = pattern.split_once('{')?;
+    if prefix.contains('}') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let end = rest.find(|ch| {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    })?;
+    Some((prefix, &rest[..end], &rest[end + 1..]))
+}
+
+fn normalize_pattern(pattern: &str) -> Cow<'_, str> {
+    if !pattern.contains(':') {
+        return Cow::Borrowed(pattern);
+    }
+
+    let mut normalized = String::with_capacity(pattern.len());
+    let mut suffix = pattern;
+    while let Some((prefix, param, rest)) = split_param(suffix) {
+        let name = param.split_once(':').map_or(param, |(name, _)| name);
+        normalized.push_str(prefix);
+        normalized.push('{');
+        normalized.push_str(name);
+        normalized.push('}');
+        suffix = rest;
+    }
+    if suffix.contains(['{', '}']) {
+        return Cow::Borrowed(pattern);
+    }
+    normalized.push_str(suffix);
+    Cow::Owned(normalized)
+}
+
+fn format_pattern(route: &str, req: &actix_web::HttpRequest) -> strfmt::Result<String> {
+    let pattern = normalize_pattern(route);
+    let extensions = req.extensions();
+    let keep = extensions
+        .get::<MetricsConfig>()
+        .map(|config| config.cardinality_keep_params.as_slice())
+        .unwrap_or_default();
+    if keep.is_empty() && captures_match(&pattern, req) {
+        return Ok(pattern.into_owned());
+    }
+
+    // Aliases can reorder names, and nested scopes can reuse them.
+    let mut captures: HashMap<_, VecDeque<_>> = HashMap::new();
+    for (name, value) in route_params(route, req) {
+        captures.entry(name).or_default().push_back(value);
+    }
+    strfmt_map(&pattern, |mut field| {
+        let name = field.key;
+        let missing = || FmtError::KeyError(name.to_owned());
+        let values = captures.get_mut(name).ok_or_else(missing)?;
+        if keep.iter().any(|key| key == name) {
+            field.str(values.pop_front().ok_or_else(missing)?)
+        } else {
+            field.str(&format!("{{{name}}}"))
+        }
+    })
+}
+
+// Actix yields each parameter followed by any named groups in its constraint.
+// Those groups are slices of the parameter, even when their names also occur
+// elsewhere in the route.
+fn route_params<'a>(
+    mut route: &str,
+    req: &'a actix_web::HttpRequest,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let mut previous: Option<(&str, &str)> = None;
+    req.match_info().iter().filter(move |&(name, value)| {
+        if let Some((field, param)) = previous {
+            let outer = param.as_bytes().as_ptr_range();
+            if outer.contains(&value.as_ptr()) {
+                return false;
+            }
+            // An empty group at the end shares its position with an adjacent parameter.
+            if value.is_empty()
+                && value.as_ptr() == outer.end
+                && (field.contains(&format!("?P<{name}>")) || field.contains(&format!("?<{name}>")))
+            {
+                return false;
+            }
+        }
+        let (_, field, rest) = split_param(route).unwrap_or_default();
+        route = rest;
+        previous = Some((field, value));
+        true
+    })
+}
+
 // Guards and aliases can leave match_pattern() and match_info() out of sync.
-// Let strfmt handle missing names and stray braces left by nested constraints.
 fn captures_match(mut pattern: &str, req: &actix_web::HttpRequest) -> bool {
     for (key, _) in req.match_info().iter() {
-        let Some((prefix, rest)) = pattern.split_once('{') else {
+        let Some((_, name, suffix)) = split_param(pattern) else {
             return false;
         };
-        let Some((name, suffix)) = rest.split_once('}') else {
-            return false;
-        };
-        if prefix.contains('}') || name != key {
+        if name != key {
             return false;
         }
         pattern = suffix;
     }
     !pattern.contains(['{', '}'])
-}
-
-// Nested constraints such as {id:[0-9]{3}} leave stray braces after normalization.
-fn has_plain_params(mut pattern: &str) -> bool {
-    while let Some((prefix, rest)) = pattern.split_once('{') {
-        let Some((name, suffix)) = rest.split_once('}') else {
-            return false;
-        };
-        if prefix.contains('}') || name.contains('{') {
-            return false;
-        }
-        pattern = suffix;
-    }
-    !pattern.contains('}')
 }
 
 #[doc(hidden)]
@@ -1204,15 +1252,24 @@ mod tests {
 
     #[test]
     fn normalize_pattern_strips_constraints() {
-        // If the regex pattern is ever changed to an invalid one, constraint_re
-        // will be None and normalization silently degrades — this catches that.
-        let prom = PrometheusMetricsBuilder::new("actix_web_prom")
-            .build()
-            .unwrap();
-        assert_eq!(prom.normalize_pattern("/api/{tail:.*}"), "/api/{tail}");
-        assert_eq!(prom.normalize_pattern("/users/{id:[0-9]+}"), "/users/{id}");
-        assert_eq!(prom.normalize_pattern("/plain/{name}"), "/plain/{name}");
-        assert_eq!(prom.normalize_pattern("/no/params"), "/no/params");
+        assert_eq!(normalize_pattern("/api/{tail:.*}"), "/api/{tail}");
+        assert_eq!(normalize_pattern("/users/{id:[0-9]+}"), "/users/{id}");
+        assert_eq!(normalize_pattern(r"/y/{y:\d{4}}"), "/y/{y}");
+        assert_eq!(
+            normalize_pattern(r"/time:{t:\d{2}:\d{2}}/{zone}"),
+            "/time:{t}/{zone}"
+        );
+        assert_eq!(normalize_pattern(r"/{code:\{\d{4}\}}"), "/{code}");
+        assert_eq!(
+            normalize_pattern(r"/{date:\d{4}-\d{2}-\d{2}}/{id:[a-z]{2,5}}"),
+            "/{date}/{id}"
+        );
+        assert_eq!(normalize_pattern("/plain/{name}"), "/plain/{name}");
+        assert_eq!(normalize_pattern("/no/params"), "/no/params");
+        assert_eq!(normalize_pattern(r"/{y:\d{4}}/été"), "/{y}/été");
+        for malformed in ["/{id:.*", "/{id:.*}}", "/}/{id:.*}"] {
+            assert_eq!(normalize_pattern(malformed), malformed);
+        }
     }
 
     #[actix_web::test]
@@ -1608,19 +1665,133 @@ actix_web_prom_http_requests_total{endpoint=\"/resource/{id}\",method=\"GET\",st
         let app = init_service(
             App::new()
                 .wrap(prometheus)
-                .service(web::resource("/resource/{id:[0-9]{3}}").to(HttpResponse::Ok)),
+                .service(web::resource("/resource/{id:[0-9]{3}}").to(HttpResponse::Ok))
+                .service(web::resource(r"/y/{y:\d{4}}").to(HttpResponse::Ok))
+                .service(
+                    web::resource(r"/y/{y:\d{4}}/{month:\d{1,2}}")
+                        .wrap_fn(|req, srv| {
+                            req.extensions_mut().insert(MetricsConfig {
+                                cardinality_keep_params: vec!["y".to_string()],
+                            });
+                            srv.call(req)
+                        })
+                        .to(HttpResponse::Ok),
+                ),
         )
         .await;
 
-        let res = call_service(&app, TestRequest::with_uri("/resource/123").to_request()).await;
-        assert!(res.status().is_success());
-        assert_eq!(read_body(res).await, "");
+        for uri in ["/resource/123", "/y/2025", "/y/2025/12"] {
+            let res = call_service(&app, TestRequest::with_uri(uri).to_request()).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            read_body(res).await;
+        }
 
         let res = call_and_read_body(&app, TestRequest::with_uri("/metrics").to_request()).await;
-        let body = String::from_utf8(res.to_vec()).unwrap();
-        assert!(body.contains(
-            "actix_web_prom_http_requests_total{endpoint=\"/resource/{id:[0-9]{3}}\",method=\"GET\",status=\"200\"} 1"
-        ));
+        let body = std::str::from_utf8(&res).unwrap();
+        for endpoint in ["/resource/{id}", "/y/{y}", "/y/2025/{month}"] {
+            let line = format!(
+                r#"actix_web_prom_http_requests_total{{endpoint="{endpoint}",method="GET",status="200"}} 1"#
+            );
+            assert!(body.contains(&line), "{body}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn middleware_keeps_repeated_parameters_in_scope_order() {
+        let prometheus = PrometheusMetricsBuilder::new("api")
+            .endpoint("/metrics")
+            .build()
+            .unwrap();
+        let app = init_service(
+            App::new().wrap(prometheus).service(
+                web::scope(r"/a/{id:\d{2}}")
+                    .service(web::resource("/b/{id}").to(HttpResponse::Ok))
+                    .service(web::resource(["/old/{id}", "/new/{name}"]).to(HttpResponse::Ok)),
+            ),
+        )
+        .await;
+
+        let cases = [
+            ("/a/12/b/345", true, "/a/12/b/345"),
+            ("/a/67/b/345", true, "/a/67/b/345"),
+            // The alias has only one id capture for two placeholders.
+            ("/a/12/new/345", true, r"/a/{id:\\d{2}}/old/{id}"),
+            ("/a/12/new/345", false, "/a/{id}/old/{id}"),
+        ];
+        for (path, keep_id, _) in cases {
+            let req = TestRequest::with_uri(path).to_request();
+            if keep_id {
+                req.extensions_mut().insert(MetricsConfig {
+                    cardinality_keep_params: vec!["id".to_string()],
+                });
+            }
+            let res = call_service(&app, req).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            read_body(res).await;
+        }
+
+        let body = call_and_read_body(&app, TestRequest::with_uri("/metrics").to_request()).await;
+        let body = std::str::from_utf8(&body).unwrap();
+        for (_, _, endpoint) in cases {
+            let line = format!(
+                r#"api_http_requests_total{{endpoint="{endpoint}",method="GET",status="200"}} 1"#
+            );
+            assert!(body.contains(&line), "{body}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn middleware_ignores_named_captures_inside_route_constraints() {
+        let prometheus = PrometheusMetricsBuilder::new("api")
+            .endpoint("/metrics")
+            .build()
+            .unwrap();
+        let app = init_service(
+            App::new()
+                .wrap(prometheus)
+                .service(
+                    web::scope("/org/{slug:(?P<id>[0-9]+)-[a-z]+}")
+                        .service(web::resource("/events/{id}").to(HttpResponse::Ok)),
+                )
+                .service(
+                    web::scope("/team/{slug:[a-z]+(?P<id>[0-9]*)}")
+                        .service(web::resource("/events/{id}").to(HttpResponse::Ok))
+                        .service(
+                            web::resource([
+                                "/old/{prefix}/{id}",
+                                "/pair/{prefix:[a-z]+}{id:[0-9]*}",
+                            ])
+                            .to(HttpResponse::Ok),
+                        ),
+                ),
+        )
+        .await;
+
+        let cases = [
+            ("/org/12-test/events/345", "/org/{slug}/events/345"),
+            ("/org/12-test/events/234", "/org/{slug}/events/234"),
+            ("/org/45-test/events/45", "/org/{slug}/events/45"),
+            ("/team/test/events/345", "/team/{slug}/events/345"),
+            ("/team/test/pair/word", "/team/{slug}/old/{prefix}/"),
+        ];
+        for (uri, _) in cases {
+            let req = TestRequest::with_uri(uri).to_request();
+            req.extensions_mut().insert(MetricsConfig {
+                cardinality_keep_params: vec!["id".to_string()],
+            });
+            let res = call_service(&app, req).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            read_body(res).await;
+        }
+
+        let body = call_and_read_body(&app, TestRequest::with_uri("/metrics").to_request()).await;
+        let body = std::str::from_utf8(&body).unwrap();
+        for (_, endpoint) in cases {
+            let line = format!(
+                r#"api_http_requests_total{{endpoint="{endpoint}",method="GET",status="200"}} 1"#
+            );
+            assert!(body.lines().any(|metric| metric == line), "{body}");
+        }
     }
 
     #[actix_web::test]
@@ -1665,7 +1836,7 @@ actix_web_prom_http_requests_total{endpoint=\"/resource/{id}\",method=\"GET\",st
         }
 
         let body = metrics.metrics().unwrap();
-        for endpoint in ["/resource/{id}", "/nested/{id:[0-9]{3}}", "UNKNOWN"] {
+        for endpoint in ["/resource/{id}", "/nested/{id}", "UNKNOWN"] {
             let labels = format!(r#"{{endpoint="{endpoint}",method="GET",status="503"}} 1"#);
             assert!(
                 body.contains(&format!("api_http_requests_total{labels}")),

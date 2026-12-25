@@ -30,6 +30,9 @@ of `http_requests_duration_seconds_name`.
 - `exclude_regex` no longer panics on invalid patterns; regex compilation is deferred to `build()` which returns the error via `Result`
 
 ### Fixed
+- Regex constraints with braces no longer cause a warning on matched routes. For example, a successful request to `/y/{y:\d{4}}` now has the default label `endpoint="/y/{y}"` instead of `endpoint="/y/{y:\\d{4}}"`.
+- When a scope and a resource reuse a name in `cardinality_keep_params`, the `endpoint` label now keeps each value in its original position. Named groups inside regex constraints do not supply parameter values.
+- With `process` enabled, the middleware no longer scrapes the Prometheus default registry twice. Separate registries no longer expose unrelated global metrics.
 - Requests for which an inner middleware returns an `Err` now appear in the metrics, with the status from `ResponseError::status_code()`. Error counts can increase after you upgrade. ([#91](https://github.com/nlopes/actix-web-prom/issues/91))
 - The endpoint set with `PrometheusMetricsBuilder::endpoint` no longer sends the `Content-Encoding` header of the response it replaces. With `Compress` as an inner middleware, clients could receive plain text marked as gzip. ([#88](https://github.com/nlopes/actix-web-prom/issues/88))
 
